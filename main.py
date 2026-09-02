@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 
+from aiohttp import web
 from dotenv import load_dotenv
 
 import discord
@@ -493,6 +494,55 @@ async def on_ready():
 
 
 # =========================================================
+# RENDER HEALTH SERVER
+# =========================================================
+
+async def health_handler(request):
+    return web.Response(text="InstaWatch is online")
+
+
+async def start_health_server():
+    # Render provides the PORT environment variable.
+    # Use 10000 as a local fallback.
+    port = int(os.getenv("PORT", "10000"))
+
+    app = web.Application()
+    app.router.add_get("/", health_handler)
+    app.router.add_get("/health", health_handler)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+
+    site = web.TCPSite(
+        runner,
+        host="0.0.0.0",
+        port=port,
+    )
+
+    await site.start()
+
+    log.info(
+        "Render health server listening on 0.0.0.0:%s",
+        port,
+    )
+
+    return runner
+
+
+async def run_bot():
+
+    health_runner = await start_health_server()
+
+    try:
+
+        await bot.start(TOKEN)
+
+    finally:
+
+        await health_runner.cleanup()
+
+
+# =========================================================
 # START BOT
 # =========================================================
 
@@ -501,7 +551,7 @@ if __name__ == "__main__":
     try:
 
         asyncio.run(
-            bot.start(TOKEN)
+            run_bot()
         )
 
     except KeyboardInterrupt:
