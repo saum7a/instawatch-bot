@@ -1,0 +1,7 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+*.log
+instawatch.db
+instawatch_backup.db

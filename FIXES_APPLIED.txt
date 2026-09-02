@@ -1,0 +1,22 @@
+InstaMonitor fixed release
+
+Main fixes:
+- Confirmed BANNED alerts no longer remove the account from monitoring.
+  The account remains monitored while UNAVAILABLE so an ACTIVE confirmation
+  can generate the RESTORED alert.
+- Pending BANNED deliveries also keep monitoring active.
+- RESTORED delivery removes the account only after successful delivery.
+- RESTORED notifications use the supplied reference style:
+  Account Recovered | @username 🏆✅
+  Followers / Following
+  Time Taken
+  Screenshot attachment
+  Unbanned at ... UTC
+- BANNED notifications use the same compact status-card structure with red styling.
+- Pending notification queue stores follower/following counts and migrates old tables.
+- Notification channel database setup uses the Database layer.
+- Legacy notification_channels tables are migrated with updated_at.
+- .env and .venv are excluded.
+
+Validation:
+All edited Python files compile successfully.

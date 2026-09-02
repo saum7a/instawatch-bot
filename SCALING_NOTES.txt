@@ -1,0 +1,18 @@
+InstaWatch production changes in this release
+
+1. Customer-visible notification style is preserved.
+2. No user/channel @mention is added to alert delivery.
+3. Time Taken and Service Value remain in BANNED and RESTORED alerts.
+4. Detection/browser wording is not displayed in notifications.
+5. Monitoring lifecycle:
+   - BAN: monitoring_active=0, recovery_watch=1 (hidden recovery watch).
+   - RESTORED: monitoring_active=0, recovery_watch=0.
+   - The monitoring loop now queries ONLY rows where monitoring_active=1 OR recovery_watch=1.
+   This fixes the previous bug where a fully restored account could continue being checked.
+6. Browser efficiency:
+   - one shared Chromium browser/context instead of creating a new context for every page
+   - image/media/font requests are blocked
+   - fixed post-navigation wait reduced from 2.5s to 0.75s
+   - concurrent account checks increased from 5 to 20
+7. This is designed to SUPPORT 200+ MONITORED ACCOUNTS. It does NOT mean 200 Chromium pages should be opened simultaneously.
+   A 2 OCPU free VM should be benchmarked before promising a 15-second SLA for 200 accounts.
