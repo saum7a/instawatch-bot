@@ -699,6 +699,28 @@ class MonitoringEngine:
 
                 accounts = await self.db.all_accounts()
 
+                # ---------------------------------------------------------
+                # RENDER DIAGNOSTIC LOGGING
+                # ---------------------------------------------------------
+                # This tells us whether the deployed instance actually has
+                # monitoring records in its SQLite database.
+                log.info(
+                    "DATABASE MONITOR: %s account(s) loaded.",
+                    len(accounts),
+                )
+
+                for account in accounts:
+                    log.info(
+                        "DATABASE ACCOUNT: id=%s owner=%s @%s status=%s "
+                        "monitoring_active=%s recovery_watch=%s",
+                        account["id"],
+                        account["owner_id"],
+                        account["username"],
+                        account["status"],
+                        account["monitoring_active"],
+                        account["recovery_watch"],
+                    )
+
                 # De-duplicate records by owner + username for this tick.
                 # Older databases can contain duplicate rows for the same
                 # Instagram username; checking both creates conflicting
@@ -717,6 +739,11 @@ class MonitoringEngine:
                     unique_accounts.append(account)
 
                 if unique_accounts:
+
+                    log.info(
+                        "MONITORING TICK: checking %s unique account(s).",
+                        len(unique_accounts),
+                    )
 
                     # Recovery-watch accounts are deliberately included in
                     # db.all_accounts(). Therefore an account that recovered
@@ -1120,6 +1147,12 @@ class MonitoringEngine:
     async def check_one(self, account):
 
         username = account["username"]
+
+        log.info(
+            "CHECKING INSTAGRAM: @%s (account_id=%s)",
+            username,
+            account["id"],
+        )
 
         result = await self.browser_check(
             username
