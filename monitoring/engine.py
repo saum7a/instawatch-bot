@@ -1044,6 +1044,112 @@ class MonitoringEngine:
                     )
 
                 # =================================================
+                # HTTP 429 RATE LIMIT
+                # =================================================
+                # A 429 is NOT proof that the account is unavailable.
+                # Give Instagram one controlled retry after a short backoff.
+                # Only classify the retry from actual page evidence.
+                if status_code == 429:
+                    log.warning(
+                        "@%s -> HTTP 429 rate limited; waiting before one retry.",
+                        username,
+                    )
+
+                    await page.wait_for_timeout(3000)
+
+                    try:
+                        retry_response = await page.goto(
+                            url,
+                            wait_until="domcontentloaded",
+                            timeout=self.timeout_seconds * 1000,
+                        )
+                        await page.wait_for_timeout(1500)
+
+                        retry_title = await page.title()
+                        try:
+                            retry_body = await page.locator("body").inner_text(
+                                timeout=10000
+                            )
+                        except Exception:
+                            retry_body = ""
+
+                        retry_text = (retry_body or "").lower()
+                        retry_title_lower = (retry_title or "").lower()
+                        retry_status = (
+                            retry_response.status if retry_response else 0
+                        )
+
+                        retry_unavailable = [
+                            "page isn't available",
+                            "page isn’t available",
+                            "page is not available",
+                            "this page isn't available",
+                            "this page isn’t available",
+                            "profile isn't available",
+                            "profile isn’t available",
+                            "the link you followed may be broken",
+                            "the page may have been removed",
+                            "user not found",
+                        ]
+
+                        if any(
+                            marker in retry_text or marker in retry_title_lower
+                            for marker in retry_unavailable
+                        ):
+                            return BrowserResult(
+                                Status.UNAVAILABLE,
+                                "HIGH",
+                                "Clear unavailable-page signal after 429 retry",
+                                retry_title,
+                                retry_body,
+                            )
+
+                        retry_signals = 0
+                        if "instagram photos and videos" in retry_title_lower:
+                            retry_signals += 1
+                        if "followers" in retry_text:
+                            retry_signals += 1
+                        if "following" in retry_text:
+                            retry_signals += 1
+                        if "posts" in retry_text:
+                            retry_signals += 1
+                        if username.lower() in retry_text:
+                            retry_signals += 1
+
+                        if retry_signals >= 2 and len(retry_body.strip()) > 100:
+                            return BrowserResult(
+                                Status.ACTIVE,
+                                "HIGH",
+                                "Browser-rendered public profile detected after 429 retry",
+                                retry_title,
+                                retry_body,
+                            )
+
+                        log.warning(
+                            "@%s -> still rate limited/no reliable evidence after retry "
+                            "(HTTP %s); keeping UNKNOWN.",
+                            username,
+                            retry_status or 429,
+                        )
+
+                        return BrowserResult(
+                            Status.UNKNOWN,
+                            "LOW",
+                            "Instagram rate limited the request (HTTP 429)",
+                            retry_title,
+                            retry_body,
+                        )
+
+                    except Exception:
+                        return BrowserResult(
+                            Status.UNKNOWN,
+                            "LOW",
+                            "Instagram rate limited the request (HTTP 429)",
+                            title,
+                            body_text,
+                        )
+
+                # =================================================
                 # HTTP ERRORS
                 # =================================================
 
