@@ -1060,7 +1060,6 @@ class MonitoringEngine:
                 if status_code in (
                     401,
                     403,
-                    429,
                     500,
                     502,
                     503,
