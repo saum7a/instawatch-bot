@@ -3,6 +3,7 @@ import logging
 import os
 
 from aiohttp import web
+
 from dotenv import load_dotenv
 
 import discord
@@ -237,6 +238,40 @@ class InstaWatchBot(commands.Bot):
         log.info(
             "InstaMonitor stopped."
         )
+
+
+# =========================================================
+# RENDER HEALTH SERVER
+# =========================================================
+
+async def health_root(request):
+    return web.Response(text="InstaWatch is online")
+
+
+async def health_check(request):
+    engine_running = bool(bot.monitor.running)
+    discord_ready = bool(bot.is_ready())
+    status = "ready" if (engine_running and discord_ready) else "starting"
+    return web.json_response({
+        "status": status,
+        "discord_ready": discord_ready,
+        "monitor_running": engine_running,
+        "guilds": len(bot.guilds),
+    })
+
+
+async def start_health_server():
+    port = int(os.getenv("PORT", "10000"))
+    app = web.Application()
+    app.router.add_get("/", health_root)
+    app.router.add_get("/health", health_check)
+    app.router.add_get("/ready", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    log.info("Render health server listening on 0.0.0.0:%s", port)
+    return runner
 
 
 # =========================================================
@@ -493,75 +528,36 @@ async def on_ready():
     )
 
 
-# =========================================================
-# RENDER HEALTH SERVER
-# =========================================================
-
-async def health_handler(request):
-    return web.Response(text="InstaWatch is online")
-
-
-async def start_health_server():
-    # Render provides the PORT environment variable.
-    # Use 10000 as a local fallback.
-    port = int(os.getenv("PORT", "10000"))
-
-    app = web.Application()
-    app.router.add_get("/", health_handler)
-    app.router.add_get("/health", health_handler)
-
-    runner = web.AppRunner(app)
-    await runner.setup()
-
-    site = web.TCPSite(
-        runner,
-        host="0.0.0.0",
-        port=port,
-    )
-
-    await site.start()
-
-    log.info(
-        "Render health server listening on 0.0.0.0:%s",
-        port,
-    )
-
-    return runner
-
-
 async def run_bot():
-
     health_runner = await start_health_server()
 
     try:
-
-        await bot.start(TOKEN)
-
+        delay = 5
+        while True:
+            try:
+                log.info("Starting Discord gateway connection...")
+                await bot.start(TOKEN, reconnect=True)
+                log.warning("Discord gateway connection ended; reconnecting...")
+                delay = 5
+            except asyncio.CancelledError:
+                raise
+            except KeyboardInterrupt:
+                raise
+            except Exception:
+                log.exception("Discord gateway connection failed; retrying in %ss.", delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60)
     finally:
+        try:
+            await bot.close()
+        finally:
+            await health_runner.cleanup()
 
-        await health_runner.cleanup()
-
-
-# =========================================================
-# START BOT
-# =========================================================
 
 if __name__ == "__main__":
-
     try:
-
-        asyncio.run(
-            run_bot()
-        )
-
+        asyncio.run(run_bot())
     except KeyboardInterrupt:
-
-        log.info(
-            "Bot stopped by user."
-        )
-
+        log.info("Bot stopped by user.")
     except Exception:
-
-        log.exception(
-            "Fatal bot error"
-        )
+        log.exception("Fatal bot error")

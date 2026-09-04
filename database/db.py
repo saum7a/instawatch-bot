@@ -73,14 +73,10 @@ class Database:
         ON notification_channels(guild_id);
         """)
 
-        # ---------------------------------------------------------
-        # MIGRATIONS
-        # ---------------------------------------------------------
-
+        # Migrate legacy notification_channels tables that predate updated_at.
         cursor = await self.conn.execute(
             "PRAGMA table_info(notification_channels)"
         )
-
         notification_columns = {
             row["name"] for row in await cursor.fetchall()
         }
@@ -89,7 +85,6 @@ class Database:
             await self.conn.execute(
                 "ALTER TABLE notification_channels ADD COLUMN updated_at TEXT"
             )
-
             await self.conn.execute(
                 """
                 UPDATE notification_channels
@@ -99,28 +94,20 @@ class Database:
                 (utcnow(),),
             )
 
-        cursor = await self.conn.execute(
-            "PRAGMA table_info(accounts)"
-        )
-
-        account_columns = {
-            row["name"] for row in await cursor.fetchall()
-        }
+        # Migrate existing accounts so a status change removes them from the
+        # customer's active monitoring list while allowing a hidden recovery
+        # watch until the restored event is detected.
+        cursor = await self.conn.execute("PRAGMA table_info(accounts)")
+        account_columns = {row["name"] for row in await cursor.fetchall()}
 
         if "monitoring_active" not in account_columns:
             await self.conn.execute(
-                """
-                ALTER TABLE accounts
-                ADD COLUMN monitoring_active INTEGER NOT NULL DEFAULT 1
-                """
+                "ALTER TABLE accounts ADD COLUMN monitoring_active INTEGER NOT NULL DEFAULT 1"
             )
 
         if "recovery_watch" not in account_columns:
             await self.conn.execute(
-                """
-                ALTER TABLE accounts
-                ADD COLUMN recovery_watch INTEGER NOT NULL DEFAULT 0
-                """
+                "ALTER TABLE accounts ADD COLUMN recovery_watch INTEGER NOT NULL DEFAULT 0"
             )
 
         await self.conn.commit()
@@ -129,10 +116,6 @@ class Database:
         if self.conn:
             await self.conn.close()
 
-    # =========================================================
-    # ACCOUNTS
-    # =========================================================
-
     async def add_account(self, owner_id, username, price):
         username = username.strip().lstrip("@").lower()
         now = utcnow()
@@ -140,55 +123,29 @@ class Database:
         await self.conn.execute(
             """
             INSERT INTO accounts
-            (
-                owner_id,
-                username,
-                price_usd,
-                first_seen_at,
-                monitoring_active,
-                recovery_watch
-            )
+            (owner_id, username, price_usd, first_seen_at, monitoring_active, recovery_watch)
             VALUES (?, ?, ?, ?, 1, 0)
-
-            ON CONFLICT(owner_id, username)
-            DO UPDATE SET
+            ON CONFLICT(owner_id, username) DO UPDATE SET
                 price_usd=excluded.price_usd,
                 monitoring_active=1,
                 recovery_watch=0
             """,
-            (
-                owner_id,
-                username,
-                price,
-                now,
-            ),
+            (owner_id, username, price, now),
         )
 
         await self.conn.commit()
 
         return await self.get_account(owner_id, username)
 
-    async def set_monitoring_state(
-        self,
-        account_id,
-        monitoring_active,
-        recovery_watch,
-    ):
+    async def set_monitoring_state(self, account_id, monitoring_active, recovery_watch):
         await self.conn.execute(
             """
             UPDATE accounts
-            SET
-                monitoring_active=?,
-                recovery_watch=?
+            SET monitoring_active=?, recovery_watch=?
             WHERE id=?
             """,
-            (
-                int(bool(monitoring_active)),
-                int(bool(recovery_watch)),
-                account_id,
-            ),
+            (int(bool(monitoring_active)), int(bool(recovery_watch)), account_id),
         )
-
         await self.conn.commit()
 
     async def remove_account(self, owner_id, username):
@@ -199,10 +156,7 @@ class Database:
             DELETE FROM accounts
             WHERE owner_id=? AND username=?
             """,
-            (
-                owner_id,
-                username,
-            ),
+            (owner_id, username),
         )
 
         await self.conn.commit()
@@ -218,10 +172,7 @@ class Database:
             FROM accounts
             WHERE owner_id=? AND username=?
             """,
-            (
-                owner_id,
-                username,
-            ),
+            (owner_id, username),
         )
 
         return await cur.fetchone()
@@ -231,8 +182,7 @@ class Database:
             """
             SELECT *
             FROM accounts
-            WHERE owner_id=?
-            AND monitoring_active=1
+            WHERE owner_id=? AND monitoring_active=1
             ORDER BY username
             """,
             (owner_id,),
@@ -241,43 +191,40 @@ class Database:
         return await cur.fetchall()
 
     async def all_accounts(self):
+        """Return only accounts that still need monitoring.
+
+        monitoring_active=1  -> visible/customer monitoring
+        recovery_watch=1     -> hidden watch after a BAN until RESTORED
+        Both flags become 0 after the RESTORED event, so the account is
+        completely removed from the monitoring loop.
         """
-        Return accounts that still require monitoring.
-
-        monitoring_active=1:
-            Normal customer monitoring.
-
-        recovery_watch=1:
-            Hidden recovery monitoring after a confirmed
-            unavailable status.
-
-        Once an account is restored:
-            monitoring_active=0
-            recovery_watch=0
-        """
-
         cur = await self.conn.execute(
             """
             SELECT *
             FROM accounts
-            WHERE monitoring_active=1
-               OR recovery_watch=1
+            WHERE monitoring_active=1 OR recovery_watch=1
             ORDER BY id
             """
         )
 
         return await cur.fetchall()
 
-    # =========================================================
-    # STATUS
-    # =========================================================
-
     async def update_check(self, account_id, new_status):
         """
         Update the result of a monitoring check.
 
-        UNKNOWN is NEVER allowed to overwrite a confirmed
-        ACTIVE or UNAVAILABLE status.
+        UNKNOWN is treated as an inconclusive check and does NOT
+        overwrite the last confirmed status.
+
+        Example:
+
+            ACTIVE -> UNKNOWN
+            stays ACTIVE
+
+            UNAVAILABLE -> UNKNOWN
+            stays UNAVAILABLE
+
+        Only ACTIVE and UNAVAILABLE can change the stored status.
         """
 
         now = utcnow()
@@ -298,22 +245,16 @@ class Database:
 
         old_status = account["status"]
 
-        # -----------------------------------------------------
-        # UNKNOWN
-        # -----------------------------------------------------
-
+        # UNKNOWN means this check wasn't reliable.
+        # Keep the previously confirmed state.
         if new_status == "UNKNOWN":
-
             await self.conn.execute(
                 """
                 UPDATE accounts
                 SET last_checked_at=?
                 WHERE id=?
                 """,
-                (
-                    now,
-                    account_id,
-                ),
+                (now, account_id),
             )
 
             await self.conn.commit()
@@ -325,15 +266,11 @@ class Database:
                 now,
             )
 
-        # -----------------------------------------------------
-        # CONFIRMED STATUS
-        # -----------------------------------------------------
-
+        # Only confirmed statuses update the stored status.
         await self.conn.execute(
             """
             UPDATE accounts
-            SET
-                previous_status=?,
+            SET previous_status=?,
                 status=?,
                 last_checked_at=?
             WHERE id=?
@@ -356,19 +293,10 @@ class Database:
         )
 
     async def mark_unavailable(self, account_id, when):
-        """
-        Store the FIRST time the account became unavailable.
-
-        We intentionally don't overwrite unavailable_since if
-        it already exists. This preserves the real outage
-        duration across bot restarts.
-        """
-
         await self.conn.execute(
             """
             UPDATE accounts
-            SET
-                unavailable_since=COALESCE(unavailable_since, ?),
+            SET unavailable_since=?,
                 last_changed_at=?
             WHERE id=?
             """,
@@ -385,8 +313,7 @@ class Database:
         await self.conn.execute(
             """
             UPDATE accounts
-            SET
-                restored_at=?,
+            SET restored_at=?,
                 last_changed_at=?
             WHERE id=?
             """,
@@ -398,10 +325,6 @@ class Database:
         )
 
         await self.conn.commit()
-
-    # =========================================================
-    # EVENTS
-    # =========================================================
 
     async def add_event(
         self,
@@ -453,8 +376,7 @@ class Database:
             """
             SELECT *
             FROM events
-            WHERE owner_id=?
-            AND username=?
+            WHERE owner_id=? AND username=?
             ORDER BY id DESC
             LIMIT ?
             """,
@@ -471,7 +393,6 @@ class Database:
         cur = await self.conn.execute(
             """
             SELECT
-
                 COUNT(*) AS events,
 
                 SUM(
@@ -502,7 +423,6 @@ class Database:
                 ) AS revenue
 
             FROM events
-
             WHERE owner_id=?
             AND detected_at>=?
             """,
@@ -513,10 +433,6 @@ class Database:
         )
 
         return await cur.fetchone()
-
-    # =========================================================
-    # SUBSCRIPTIONS
-    # =========================================================
 
     async def subscription(self, user_id):
         cur = await self.conn.execute(
@@ -566,61 +482,31 @@ class Database:
 
         await self.conn.commit()
 
-    # =========================================================
-    # NOTIFICATION CHANNEL
-    # =========================================================
-
-    async def set_notification_channel(
-        self,
-        owner_id,
-        guild_id,
-        channel_id,
-    ):
+    async def set_notification_channel(self, owner_id, guild_id, channel_id):
         await self.conn.execute(
             """
             INSERT INTO notification_channels
-            (
-                owner_id,
-                guild_id,
-                channel_id,
-                updated_at
-            )
+                (owner_id, guild_id, channel_id, updated_at)
             VALUES (?, ?, ?, ?)
-
-            ON CONFLICT(owner_id)
-            DO UPDATE SET
+            ON CONFLICT(owner_id) DO UPDATE SET
                 guild_id=excluded.guild_id,
                 channel_id=excluded.channel_id,
                 updated_at=excluded.updated_at
             """,
-            (
-                owner_id,
-                guild_id,
-                channel_id,
-                utcnow(),
-            ),
+            (owner_id, guild_id, channel_id, utcnow()),
         )
-
         await self.conn.commit()
 
     async def get_notification_channel(self, owner_id):
         cur = await self.conn.execute(
             """
-            SELECT
-                guild_id,
-                channel_id,
-                updated_at
+            SELECT guild_id, channel_id, updated_at
             FROM notification_channels
             WHERE owner_id=?
             """,
             (owner_id,),
         )
-
         return await cur.fetchone()
-
-    # =========================================================
-    # SUBSCRIPTION EXPIRY
-    # =========================================================
 
     async def deactivate_expired(self):
         now = utcnow()

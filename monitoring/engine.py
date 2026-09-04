@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import random
 from datetime import datetime, timezone
 
 import discord
@@ -145,7 +146,15 @@ class MonitoringEngine:
         self.browser_lock = asyncio.Lock()
 
         # Maximum number of simultaneous Instagram checks.
-        self.browser_sem = asyncio.Semaphore(5)
+        self.concurrency = max(1, int(os.getenv("MONITOR_CONCURRENCY", "5")))
+        self.browser_sem = asyncio.Semaphore(self.concurrency)
+
+        # Per-account cooldown after HTTP 429/rate-limit responses.
+        # This prevents the old 3-second retry loop from making rate limits worse.
+        self.rate_limit_until = {}
+        self.rate_limit_level = {}
+        self.rate_limit_base = 60
+        self.rate_limit_max = 15 * 60
 
         # account_id -> {
         #     "status": Status,
@@ -176,9 +185,10 @@ class MonitoringEngine:
 
         log.info(
             "Monitoring engine started: "
-            "interval=%ss confirmations=%s",
+            "interval=%ss confirmations=%s concurrency=%s",
             self.interval,
             self.confirmation_required,
+            self.concurrency,
         )
 
     # =====================================================
@@ -699,58 +709,10 @@ class MonitoringEngine:
 
                 accounts = await self.db.all_accounts()
 
-                # ---------------------------------------------------------
-                # RENDER DIAGNOSTIC LOGGING
-                # ---------------------------------------------------------
-                # This tells us whether the deployed instance actually has
-                # monitoring records in its SQLite database.
-                log.info(
-                    "DATABASE MONITOR: %s account(s) loaded.",
-                    len(accounts),
-                )
+                if accounts:
 
-                for account in accounts:
-                    log.info(
-                        "DATABASE ACCOUNT: id=%s owner=%s @%s status=%s "
-                        "monitoring_active=%s recovery_watch=%s",
-                        account["id"],
-                        account["owner_id"],
-                        account["username"],
-                        account["status"],
-                        account["monitoring_active"],
-                        account["recovery_watch"],
-                    )
-
-                # De-duplicate records by owner + username for this tick.
-                # Older databases can contain duplicate rows for the same
-                # Instagram username; checking both creates conflicting
-                # confirmation counters and noisy logs.
-                unique_accounts = []
-                seen_accounts = set()
-
-                for account in accounts:
-                    key = (
-                        account["owner_id"],
-                        str(account["username"]).strip().lstrip("@").lower(),
-                    )
-                    if key in seen_accounts:
-                        continue
-                    seen_accounts.add(key)
-                    unique_accounts.append(account)
-
-                if unique_accounts:
-
-                    log.info(
-                        "MONITORING TICK: checking %s unique account(s).",
-                        len(unique_accounts),
-                    )
-
-                    # Recovery-watch accounts are deliberately included in
-                    # db.all_accounts(). Therefore an account that recovered
-                    # while the bot was offline is checked immediately on the
-                    # first monitoring tick after startup.
                     results = await asyncio.gather(
-                        *(self.check_one(account) for account in unique_accounts),
+                        *(self.check_one(account) for account in accounts),
                         return_exceptions=True,
                     )
 
@@ -794,6 +756,16 @@ class MonitoringEngine:
 
         async with self.browser_sem:
 
+            now = asyncio.get_running_loop().time()
+            cooldown_until = self.rate_limit_until.get(username, 0)
+            if cooldown_until > now:
+                remaining = int(cooldown_until - now)
+                return BrowserResult(
+                    Status.UNKNOWN,
+                    "LOW",
+                    f"Instagram rate-limit cooldown ({remaining}s remaining)",
+                )
+
             page = None
 
             try:
@@ -806,6 +778,10 @@ class MonitoringEngine:
                     )
 
                 page = await self.browser_context.new_page()
+
+                # Spread requests slightly so a large customer base does not
+                # create a synchronized burst every scheduler tick.
+                await asyncio.sleep(random.uniform(0.0, 1.0))
 
                 url = (
                     f"https://www.instagram.com/"
@@ -927,92 +903,21 @@ class MonitoringEngine:
                     )
 
                 # =================================================
-                # EMPTY / NOT-YET-RENDERED PAGE
+                # EMPTY PAGE
                 # =================================================
-                # Instagram can occasionally return a shell with an empty
-                # body. Do not immediately classify it as UNKNOWN. Give the
-                # same page a couple of short reload attempts first.
+
                 if (
                     title.strip().lower() == "instagram"
                     and len(body_text.strip()) == 0
                 ):
-                    for retry in range(2):
-                        try:
-                            await page.reload(
-                                wait_until="domcontentloaded",
-                                timeout=self.timeout_seconds * 1000,
-                            )
-                            await page.wait_for_timeout(1200)
 
-                            title = await page.title()
-
-                            try:
-                                body_text = await page.locator(
-                                    "body"
-                                ).inner_text(timeout=5000)
-                            except Exception:
-                                body_text = ""
-
-                            text = (body_text or "").lower()
-                            title_lower = (title or "").lower()
-
-                            # Re-run the strongest status checks after the
-                            # reload. This prevents a temporary empty response
-                            # from becoming a false UNKNOWN.
-                            unavailable_markers = [
-                                "sorry, this page isn't available",
-                                "page isn't available",
-                                "the link you followed may be broken",
-                                "user not found",
-                                "profile isn't available",
-                                "this account is unavailable",
-                            ]
-
-                            if any(marker in text for marker in unavailable_markers):
-                                return BrowserResult(
-                                    Status.UNAVAILABLE,
-                                    "HIGH",
-                                    "Clear unavailable-page signal after retry",
-                                    title,
-                                    body_text,
-                                )
-
-                            active_signals = 0
-                            if username.lower() in text:
-                                active_signals += 1
-                            if "followers" in text:
-                                active_signals += 1
-                            if "following" in text:
-                                active_signals += 1
-                            if "posts" in text:
-                                active_signals += 1
-
-                            if active_signals >= 2 and len(body_text.strip()) > 100:
-                                return BrowserResult(
-                                    Status.ACTIVE,
-                                    "HIGH",
-                                    "Profile rendered after retry",
-                                    title,
-                                    body_text,
-                                )
-
-                            # If Instagram returns a useful non-empty page,
-                            # continue through the normal classifier instead
-                            # of treating the original empty shell as final.
-                            if len(body_text.strip()) > 100:
-                                break
-
-                        except Exception:
-                            continue
-
-                    if len((body_text or "").strip()) == 0:
-                        return BrowserResult(
-                            Status.UNKNOWN,
-                            "LOW",
-                            "Instagram page remained empty after retries",
-                            title,
-                            body_text,
-                        )
+                    return BrowserResult(
+                        Status.UNKNOWN,
+                        "LOW",
+                        "Instagram returned an empty page",
+                        title,
+                        body_text,
+                    )
 
                 # =================================================
                 # LOGIN / CHALLENGE / RATE LIMIT
@@ -1044,112 +949,6 @@ class MonitoringEngine:
                     )
 
                 # =================================================
-                # HTTP 429 RATE LIMIT
-                # =================================================
-                # A 429 is NOT proof that the account is unavailable.
-                # Give Instagram one controlled retry after a short backoff.
-                # Only classify the retry from actual page evidence.
-                if status_code == 429:
-                    log.warning(
-                        "@%s -> HTTP 429 rate limited; waiting before one retry.",
-                        username,
-                    )
-
-                    await page.wait_for_timeout(3000)
-
-                    try:
-                        retry_response = await page.goto(
-                            url,
-                            wait_until="domcontentloaded",
-                            timeout=self.timeout_seconds * 1000,
-                        )
-                        await page.wait_for_timeout(1500)
-
-                        retry_title = await page.title()
-                        try:
-                            retry_body = await page.locator("body").inner_text(
-                                timeout=10000
-                            )
-                        except Exception:
-                            retry_body = ""
-
-                        retry_text = (retry_body or "").lower()
-                        retry_title_lower = (retry_title or "").lower()
-                        retry_status = (
-                            retry_response.status if retry_response else 0
-                        )
-
-                        retry_unavailable = [
-                            "page isn't available",
-                            "page isn’t available",
-                            "page is not available",
-                            "this page isn't available",
-                            "this page isn’t available",
-                            "profile isn't available",
-                            "profile isn’t available",
-                            "the link you followed may be broken",
-                            "the page may have been removed",
-                            "user not found",
-                        ]
-
-                        if any(
-                            marker in retry_text or marker in retry_title_lower
-                            for marker in retry_unavailable
-                        ):
-                            return BrowserResult(
-                                Status.UNAVAILABLE,
-                                "HIGH",
-                                "Clear unavailable-page signal after 429 retry",
-                                retry_title,
-                                retry_body,
-                            )
-
-                        retry_signals = 0
-                        if "instagram photos and videos" in retry_title_lower:
-                            retry_signals += 1
-                        if "followers" in retry_text:
-                            retry_signals += 1
-                        if "following" in retry_text:
-                            retry_signals += 1
-                        if "posts" in retry_text:
-                            retry_signals += 1
-                        if username.lower() in retry_text:
-                            retry_signals += 1
-
-                        if retry_signals >= 2 and len(retry_body.strip()) > 100:
-                            return BrowserResult(
-                                Status.ACTIVE,
-                                "HIGH",
-                                "Browser-rendered public profile detected after 429 retry",
-                                retry_title,
-                                retry_body,
-                            )
-
-                        log.warning(
-                            "@%s -> still rate limited/no reliable evidence after retry "
-                            "(HTTP %s); keeping UNKNOWN.",
-                            username,
-                            retry_status or 429,
-                        )
-
-                        return BrowserResult(
-                            Status.UNKNOWN,
-                            "LOW",
-                            "Instagram rate limited the request (HTTP 429)",
-                            retry_title,
-                            retry_body,
-                        )
-
-                    except Exception:
-                        return BrowserResult(
-                            Status.UNKNOWN,
-                            "LOW",
-                            "Instagram rate limited the request (HTTP 429)",
-                            title,
-                            body_text,
-                        )
-
-                # =================================================
                 # HTTP ERRORS
                 # =================================================
 
@@ -1162,6 +961,35 @@ class MonitoringEngine:
                         title,
                         body_text,
                     )
+
+                if status_code == 429:
+                    level = min(self.rate_limit_level.get(username, 0) + 1, 8)
+                    self.rate_limit_level[username] = level
+                    cooldown = min(
+                        self.rate_limit_base * (2 ** (level - 1)),
+                        self.rate_limit_max,
+                    )
+                    # Small jitter prevents many accounts from retrying at exactly
+                    # the same second after a shared rate-limit event.
+                    cooldown += random.randint(0, 15)
+                    self.rate_limit_until[username] = (
+                        asyncio.get_running_loop().time() + cooldown
+                    )
+                    log.warning(
+                        "@%s -> HTTP 429; backing off for %ss (level %s).",
+                        username, cooldown, level,
+                    )
+                    return BrowserResult(
+                        Status.UNKNOWN,
+                        "LOW",
+                        f"HTTP 429 rate limit; cooldown {cooldown}s",
+                        title,
+                        body_text,
+                    )
+
+                # A successful non-rate-limited response resets the backoff.
+                self.rate_limit_level.pop(username, None)
+                self.rate_limit_until.pop(username, None)
 
                 if status_code in (
                     401,
@@ -1252,12 +1080,6 @@ class MonitoringEngine:
     async def check_one(self, account):
 
         username = account["username"]
-
-        log.info(
-            "CHECKING INSTAGRAM: @%s (account_id=%s)",
-            username,
-            account["id"],
-        )
 
         result = await self.browser_check(
             username
@@ -1372,30 +1194,16 @@ class MonitoringEngine:
         # ACTIVE -> UNAVAILABLE
         # =================================================
 
-        if confirmed_status == Status.UNAVAILABLE.value:
+        if (
+            previous_status == Status.ACTIVE.value
+            and
+            confirmed_status == Status.UNAVAILABLE.value
+        ):
 
-            # Persist the first confirmed unavailable timestamp even when the
-            # database record was created before recovery-watch support was
-            # added. This timestamp survives bot restarts.
             await self.db.mark_unavailable(
                 account_id,
                 detected_at,
             )
-
-            # A confirmed unavailable account should no longer be part of the
-            # customer's active list, but must remain in hidden recovery-watch
-            # so an ACTIVE result after a bot restart can trigger RESTORED.
-            await self.db.set_monitoring_state(
-                account_id,
-                monitoring_active=False,
-                recovery_watch=True,
-            )
-
-            # Only create a BANNED event/notification when this is an actual
-            # transition from ACTIVE -> UNAVAILABLE. If the account was already
-            # stored as UNAVAILABLE, do not generate duplicate ban alerts.
-            if previous_status != Status.ACTIVE.value:
-                return
 
             await self.db.add_event(
                 old_account,
@@ -1421,6 +1229,15 @@ class MonitoringEngine:
                 old_account,
                 result,
                 detected_at,
+            )
+
+            # Remove it from the customer's ACTIVE monitoring list immediately
+            # after the status change, but keep a hidden recovery watch so a
+            # future ACTIVE confirmation can still generate RESTORED.
+            await self.db.set_monitoring_state(
+                account_id,
+                monitoring_active=False,
+                recovery_watch=True,
             )
 
             if delivered:
